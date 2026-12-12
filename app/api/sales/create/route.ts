@@ -2,6 +2,7 @@ import { supabase } from "@/lib/supabase";
 import { NextResponse } from "next/server";
 import { generateInvoiceNumber, buildInvoiceData } from "@/lib/invoice-engine";
 import { requireShopAuth } from "@/lib/auth-guard";
+import { priceSale, resolvePayment } from "@/lib/sale-pricing";
 
 export async function POST(req: Request) {
   try {
@@ -14,33 +15,49 @@ export async function POST(req: Request) {
       customer_phone,
       discount_amount = 0,
       tax_amount = 0,
-      total,
       paid_amount,
-      change_amount = 0,
-      due_amount = 0,
       payments = [],
       notes,
     } = body;
+    // Deliberately NOT read from the client: total, change_amount,
+    // due_amount and every per-item price/cost/name/stock field. Prices
+    // are re-read from the products table below (see lib/sale-pricing.ts),
+    // so a tampered request cannot under-price a sale or fake profit.
 
-    if (!cart || cart.length === 0) {
+    if (!Array.isArray(cart) || cart.length === 0) {
       return NextResponse.json(
         { success: false, message: "Cart cannot be empty" },
         { status: 400 }
       );
     }
 
-    const calculatedTotal = Number(total || cart.reduce(
-      (sum: number, item: any) => sum + Number(item.sell_price || 0) * item.quantity,
-      0
-    ));
+    // 0. Re-price the cart server-side from the database.
+    const productIds = [
+      ...new Set(
+        cart
+          .map((item: any) => item?.id)
+          .filter((id: unknown): id is string => typeof id === "string" && id.trim() !== "")
+      ),
+    ];
+    const { data: dbProducts, error: productsError } = await supabase
+      .from("products")
+      .select("id, name, sell_price, buy_price, stock")
+      .in("id", productIds);
 
-    const finalPaid = Number(paid_amount ?? (payments.length > 0
-      ? payments.reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0)
-      : calculatedTotal));
+    if (productsError) {
+      return NextResponse.json(
+        { success: false, message: "Failed to load product prices" },
+        { status: 500 }
+      );
+    }
 
-    const finalDue = Number(due_amount ?? Math.max(0, calculatedTotal - finalPaid));
-    const finalChange = Number(change_amount ?? Math.max(0, finalPaid - calculatedTotal));
-    const paymentStatus = finalDue <= 0 ? "PAID" : finalPaid > 0 ? "PARTIAL" : "DUE";
+    // Throws SalePricingError (400) for unknown products / bad quantities /
+    // negative discount or tax, before anything is written.
+    const priced = priceSale(cart, dbProducts || [], {
+      discountAmount: discount_amount,
+      taxAmount: tax_amount,
+    });
+    const payment = resolvePayment(priced.total, payments, paid_amount);
 
     const invoice_no = generateInvoiceNumber("STA");
 
@@ -52,13 +69,13 @@ export async function POST(req: Request) {
           invoice_no,
           store_id: session.store?.id || null,
           cashier_id: session.user?.id || null,
-          total: calculatedTotal,
-          discount_amount: Number(discount_amount || 0),
-          tax_amount: Number(tax_amount || 0),
-          paid_amount: finalPaid,
-          change_amount: finalChange,
-          due_amount: finalDue,
-          payment_status: paymentStatus,
+          total: priced.total,
+          discount_amount: priced.discountAmount,
+          tax_amount: priced.taxAmount,
+          paid_amount: payment.paid,
+          change_amount: payment.change,
+          due_amount: payment.due,
+          payment_status: payment.status,
           notes: notes || null,
         },
       ])
@@ -73,26 +90,19 @@ export async function POST(req: Request) {
     }
 
     // 2. Insert Sale Items (Preserving immutable transaction snapshot)
-    const saleItems = cart.map((item: any) => {
-      const qty = Number(item.quantity) || 1;
-      const sellPrice = Number(item.sell_price ?? item.price ?? 0);
-      const buyPrice = Number(item.buy_price ?? item.cost_price ?? item.cost ?? 0);
-      const subtotal = qty * sellPrice;
-
-      return {
-        sale_id: saleData.id,
-        product_id: item.id,
-        product_name: item.name || "Product",
-        quantity: qty,
-        unit_price: sellPrice,
-        unit_cost: buyPrice,
-        price: sellPrice,
-        cost: buyPrice,
-        subtotal: subtotal,
-        total: subtotal,
-        profit: (sellPrice - buyPrice) * qty,
-      };
-    });
+    const saleItems = priced.lines.map((line) => ({
+      sale_id: saleData.id,
+      product_id: line.product.id,
+      product_name: line.product.name || "Product",
+      quantity: line.quantity,
+      unit_price: line.unitPrice,
+      unit_cost: line.unitCost,
+      price: line.unitPrice,
+      cost: line.unitCost,
+      subtotal: line.subtotal,
+      total: line.subtotal,
+      profit: line.profit,
+    }));
 
     const { error: itemsError } = await supabase.from("sale_items").insert(saleItems);
     if (itemsError) {
@@ -100,7 +110,7 @@ export async function POST(req: Request) {
     }
 
     // 3. Insert Payment Tenders
-    const paymentRows = (payments.length > 0 ? payments : [{ method: "CASH", amount: finalPaid }]).map(
+    const paymentRows = (payments.length > 0 ? payments : [{ method: "CASH", amount: payment.paid }]).map(
       (p: any) => ({
         sale_id: saleData.id,
         payment_method: p.method || p.payment_method || "CASH",
@@ -115,24 +125,18 @@ export async function POST(req: Request) {
     }
 
     // 4. Update Stock & Log Stock Movements Ledger (Server-authoritative)
-    for (const item of cart) {
-      if (!item.id) continue;
-
-      const { data: dbProduct } = await supabase
-        .from("products")
-        .select("stock")
-        .eq("id", item.id)
-        .single();
-
-      const currentStock = dbProduct ? Number(dbProduct.stock) : Number(item.stock || 0);
-      const qtyDeducted = Number(item.quantity) || 1;
+    // Stock comes from the same database rows used for pricing; duplicate
+    // cart lines were already merged, so each product is deducted once.
+    for (const line of priced.lines) {
+      const currentStock = Number(line.product.stock) || 0;
+      const qtyDeducted = line.quantity;
       const newStock = Math.max(0, currentStock - qtyDeducted);
 
       // Update product stock
       await supabase
         .from("products")
         .update({ stock: newStock })
-        .eq("id", item.id);
+        .eq("id", line.product.id);
 
       // Record immutable stock movement
       try {
