@@ -3,6 +3,11 @@ import { NextResponse } from "next/server";
 import { generateInvoiceNumber, buildInvoiceData } from "@/lib/invoice-engine";
 import { requireShopAuth } from "@/lib/auth-guard";
 import { priceSale, resolvePayment } from "@/lib/sale-pricing";
+import {
+  buildRecordSalePayload,
+  mapRecordSaleError,
+  parseRecordedSale,
+} from "@/lib/record-sale";
 
 export async function POST(req: Request) {
   try {
@@ -31,7 +36,11 @@ export async function POST(req: Request) {
       );
     }
 
-    // 0. Re-price the cart server-side from the database.
+    // 0. Re-price the cart server-side from the database. This is the
+    // friendly pre-check (unknown products / bad quantities fail with a
+    // 400 before anything is written); the RPC below re-applies the same
+    // rules from the locked product rows, so the recorded totals are the
+    // database's own even if a price changes in between.
     const productIds = [
       ...new Set(
         cart
@@ -61,102 +70,39 @@ export async function POST(req: Request) {
 
     const invoice_no = generateInvoiceNumber("STA");
 
-    // 1. Insert Sales Record
-    const { data: saleData, error: saleError } = await supabase
-      .from("sales")
-      .insert([
-        {
-          invoice_no,
-          store_id: session.store?.id || null,
-          cashier_id: session.user?.id || null,
-          total: priced.total,
-          discount_amount: priced.discountAmount,
-          tax_amount: priced.taxAmount,
-          paid_amount: payment.paid,
-          change_amount: payment.change,
-          due_amount: payment.due,
-          payment_status: payment.status,
-          notes: notes || null,
-        },
-      ])
-      .select()
-      .single();
-
-    if (saleError || !saleData) {
-      return NextResponse.json(
-        { success: false, message: saleError?.message || "Failed to create sale record" },
-        { status: 500 }
-      );
-    }
-
-    // 2. Insert Sale Items (Preserving immutable transaction snapshot)
-    const saleItems = priced.lines.map((line) => ({
-      sale_id: saleData.id,
-      product_id: line.product.id,
-      product_name: line.product.name || "Product",
-      quantity: line.quantity,
-      unit_price: line.unitPrice,
-      unit_cost: line.unitCost,
-      price: line.unitPrice,
-      cost: line.unitCost,
-      subtotal: line.subtotal,
-      total: line.subtotal,
-      profit: line.profit,
-    }));
-
-    const { error: itemsError } = await supabase.from("sale_items").insert(saleItems);
-    if (itemsError) {
-      console.warn("Sale items insertion warning:", itemsError);
-    }
-
-    // 3. Insert Payment Tenders
-    const paymentRows = (payments.length > 0 ? payments : [{ method: "CASH", amount: payment.paid }]).map(
-      (p: any) => ({
-        sale_id: saleData.id,
-        payment_method: p.method || p.payment_method || "CASH",
-        amount: Number(p.amount || 0),
-        transaction_ref: p.transaction_ref || null,
+    // 1. Record the whole sale atomically. record_sale_atomic inserts the
+    // sale, its items and its payment tenders, deducts stock (locking the
+    // product rows first, so concurrent checkouts cannot race) and writes
+    // the stock_movements ledger — all in ONE database transaction. If any
+    // step fails, everything rolls back; there is no half-written sale and
+    // no warn-and-continue. Requires migration
+    // 20260915000016_record_sale_atomic.sql to be applied.
+    const { data: recordedData, error: recordError } = await supabase.rpc(
+      "record_sale_atomic",
+      buildRecordSalePayload({
+        invoiceNo: invoice_no,
+        storeId: session.store?.id || null,
+        cashierId: session.user?.id || null,
+        priced,
+        payments,
+        paidAmount: payment.paid,
+        notes,
       })
     );
 
-    const { error: paymentsError } = await supabase.from("payments").insert(paymentRows);
-    if (paymentsError) {
-      console.warn("Payments insertion warning:", paymentsError);
+    if (recordError) {
+      const { status, message } = mapRecordSaleError(recordError);
+      return NextResponse.json({ success: false, message }, { status });
     }
 
-    // 4. Update Stock & Log Stock Movements Ledger (Server-authoritative)
-    // Stock comes from the same database rows used for pricing; duplicate
-    // cart lines were already merged, so each product is deducted once.
-    for (const line of priced.lines) {
-      const currentStock = Number(line.product.stock) || 0;
-      const qtyDeducted = line.quantity;
-      const newStock = Math.max(0, currentStock - qtyDeducted);
+    // Throws (500) if the RPC returned no sale, rather than issuing an
+    // invoice for a sale that was never recorded.
+    const recorded = parseRecordedSale(recordedData);
+    const saleData = recorded.sale;
 
-      // Update product stock
-      await supabase
-        .from("products")
-        .update({ stock: newStock })
-        .eq("id", line.product.id);
-
-      // Record immutable stock movement
-      try {
-        await supabase.from("stock_movements").insert([
-          {
-            movement_type: "SALE",
-            quantity: -qtyDeducted,
-            previous_stock: currentStock,
-            new_stock: newStock,
-            reference_id: saleData.id,
-            reference_type: "SALE",
-            notes: `POS Sale: ${invoice_no}`,
-          },
-        ]);
-      } catch {
-        // Stock movement logging error non-blocking
-      }
-    }
-
-    // 5. Fetch Store Settings to build complete Invoice snapshot
+    // 2. Fetch Store Settings to build complete Invoice snapshot. The
+    // invoice is built from the rows the RPC actually recorded, so it can
+    // never disagree with the database.
     const { data: settings } = await supabase
       .from("settings")
       .select("*")
@@ -172,14 +118,14 @@ export async function POST(req: Request) {
 
     const invoice = buildInvoiceData(
       saleSnapshot,
-      saleItems,
-      paymentRows,
+      recorded.items,
+      recorded.payments,
       settings || {}
     );
 
     return NextResponse.json({
       success: true,
-      invoice_no,
+      invoice_no: saleData.invoice_no || invoice_no,
       sale_id: saleData.id,
       invoice,
     });
